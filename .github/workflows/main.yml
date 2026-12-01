@@ -14,5 +14,5 @@ jobs:
       - run: pip install -r requirements.txt
       - env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: timeout 840 python gold_strategy.py 
+        run: timeout 840 python-u gold_strategy.py 
     
