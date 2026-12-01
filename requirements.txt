@@ -1,0 +1,6 @@
+yfinance
+smartmoneyconcepts
+mplfinance
+pytz
+google-genai
+requests
