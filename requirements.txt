@@ -4,3 +4,4 @@ mplfinance
 pytz
 google-genai
 requests
+six
