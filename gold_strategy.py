@@ -1,6 +1,4 @@
-import yfinance as yf
-import pandas as pd
-import mplfinance as mpf
+
 import requests
 import time
 from datetime import datetime
