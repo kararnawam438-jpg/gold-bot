@@ -18,14 +18,30 @@ TP1_DOLLARS = 7.0                # الهدف الأول السريع ($7 لتأ
 TP2_DOLLARS = 14.0               # الهدف الثاني ($14 لاقتناص كامل الموجة)
 MIN_ATR_VOLATILITY = 1.8         # أقل تذبذب مقبول على فريم 15m لتجنب السوق الميت
 CHECK_INTERVAL_MINUTES = 5       # فحص كل 5 دقائق
+DEFAULT_SPOT_OFFSET = -30.60     # الفارق الافتراضي بين العقود الآجلة GC=F والسعر الفوري XAUUSD
 
 # قراءة المفاتيح بأمان من GitHub Secrets
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "gold-bot-9921")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "gold-bot-9921").strip()
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 last_sent_signal_id = None
 last_heartbeat_date = None
+
+def get_spot_offset(futures_price):
+    """حساب الفارق اللحظي بين العقود الآجلة (GC=F) والسعر الفوري (XAUUSD) تلقائياً"""
+    try:
+        spot_df = yf.download("XAUUSD=X", period="1d", interval="5m", progress=False)
+        if not spot_df.empty:
+            spot_df.columns = [col[0].lower() if isinstance(col, tuple) else col.lower() for col in spot_df.columns]
+            spot_price = float(spot_df['close'].dropna().iloc[-1])
+            diff = spot_price - futures_price
+            # التأكد أن الفارق منطقي (بين -60 و +10 دولار)
+            if -60.0 <= diff <= 10.0:
+                return round(diff, 2)
+    except Exception:
+        pass
+    return DEFAULT_SPOT_OFFSET
 
 def check_news_with_gemini(setup_type, current_price, quality_tag):
     """فحص الأخبار العاجلة خلال الـ 60 دقيقة القادمة فقط"""
@@ -33,7 +49,7 @@ def check_news_with_gemini(setup_type, current_price, quality_tag):
         return True, "تم تخطي فحص الأخبار (مفتاح API غير مضاف في Secrets)."
 
     prompt = (
-        f"أنت محلل مضاربة يومية (Scalping) في الذهب (XAUUSD). السعر الحالي ${current_price:.2f}. "
+        f"أنت محلل مضاربة يومية (Scalping) في الذهب (XAUUSD). السعر الفوري الحالي ${current_price:.2f}. "
         f"رصد البوت {quality_tag} من نوع {setup_type}. "
         f"ابحث في أخبار اليوم: هل يوجد خبر اقتصادي أمريكي شديد التأثير (CPI, FOMC, NFP, PPI, Powell) "
         f"سيصدر خلال الـ 60 دقيقة القادمة أو صدر للتو، أو تصعيد جيوسياسي مفاجئ الآن؟ "
@@ -52,7 +68,7 @@ def check_news_with_gemini(setup_type, current_price, quality_tag):
         reply = response.text.strip()
         return reply.startswith("مسموح"), reply
     except Exception as e:
-        return True, f"تعذر فحص الأخبار ({e})، تم الاعتماد على التحليل الفني."
+        return True, f"تنبيه مفتاح API: تأكد من تحديث GEMINI_API_KEY في Secrets ({str(e)[:60]})."
 
 def send_phone_alert(title, message, chart_path=None, priority="high", tags="chart_with_upwards_trend,moneybag"):
     """إرسال إشعار نصي وصورة الشارت إلى تطبيق ntfy"""
@@ -114,7 +130,7 @@ def get_liquidity_levels(df_15m, now_baghdad):
 
     return {"PDH": pdh, "PDL": pdl, "ASIA_HIGH": asia_high, "ASIA_LOW": asia_low}
 
-def check_liquidity_sweep(df_15m, levels, trend_dir):
+def check_liquidity_sweep(df_15m, levels, trend_dir, offset):
     """فحص سحب سيولة PDH/PDL أو مدى آسيا خلال آخر 12 شمعة (3 ساعات)"""
     recent = df_15m.tail(12)
     current_close = float(recent['close'].iloc[-1])
@@ -124,29 +140,33 @@ def check_liquidity_sweep(df_15m, levels, trend_dir):
     swept = []
     if trend_dir == 1:
         if recent_low < levels["PDL"] and current_close > levels["PDL"]:
-            swept.append(f"قاع أمس PDL (${levels['PDL']:.2f})")
+            swept.append(f"قاع أمس PDL (${levels['PDL'] + offset:.2f})")
         if levels["ASIA_LOW"] and recent_low < levels["ASIA_LOW"] and current_close > levels["ASIA_LOW"]:
-            swept.append(f"قاع آسيا (${levels['ASIA_LOW']:.2f})")
+            swept.append(f"قاع آسيا (${levels['ASIA_LOW'] + offset:.2f})")
     else:
         if recent_high > levels["PDH"] and current_close < levels["PDH"]:
-            swept.append(f"قمة أمس PDH (${levels['PDH']:.2f})")
+            swept.append(f"قمة أمس PDH (${levels['PDH'] + offset:.2f})")
         if levels["ASIA_HIGH"] and recent_high > levels["ASIA_HIGH"] and current_close < levels["ASIA_HIGH"]:
-            swept.append(f"قمة آسيا (${levels['ASIA_HIGH']:.2f})")
+            swept.append(f"قمة آسيا (${levels['ASIA_HIGH'] + offset:.2f})")
 
     return (len(swept) > 0), (" + ".join(swept) if swept else "لا يوجد")
 
-def generate_chart(df_15m, ob_top, ob_bottom, fvg_top, fvg_bottom, levels, trend_dir):
+def generate_chart(df_15m, ob_top, ob_bottom, fvg_top, fvg_bottom, levels, trend_dir, offset):
     plot_df = df_15m.tail(75).copy()
-    lines = [ob_top, ob_bottom, levels["PDH"], levels["PDL"]]
+    # تعديل أسعار الشموع والخطوط لتطابق سعر السبوت XAUUSD على الشارت
+    for col in ['open', 'high', 'low', 'close']:
+        plot_df[col] = plot_df[col] + offset
+
+    lines = [ob_top + offset, ob_bottom + offset, levels["PDH"] + offset, levels["PDL"] + offset]
     ob_color = 'green' if trend_dir == 1 else 'red'
     colors = [ob_color, ob_color, 'orange', 'orange']
 
     if levels["ASIA_HIGH"] and levels["ASIA_LOW"]:
-        lines.extend([levels["ASIA_HIGH"], levels["ASIA_LOW"]])
+        lines.extend([levels["ASIA_HIGH"] + offset, levels["ASIA_LOW"] + offset])
         colors.extend(['purple', 'purple'])
 
     if fvg_top is not None and fvg_bottom is not None:
-        lines.extend([fvg_top, fvg_bottom])
+        lines.extend([fvg_top + offset, fvg_bottom + offset])
         colors.extend(['dodgerblue', 'dodgerblue'])
 
     chart_file = "gold_pro_chart.png"
@@ -154,8 +174,8 @@ def generate_chart(df_15m, ob_top, ob_bottom, fvg_top, fvg_bottom, levels, trend
         plot_df,
         type='candle',
         style='charles',
-        title='Gold (XAU) - Pro Scalping (SMC + Liquidity + AI)',
-        ylabel='Price ($)',
+        title='XAUUSD (Spot Adjusted) - Pro Scalping SMC + AI',
+        ylabel='Spot Price ($)',
         hlines=dict(hlines=lines, colors=colors, linestyle='--', linewidths=1.3),
         savefig=chart_file
     )
@@ -182,10 +202,14 @@ def scan_market():
     # 3. جلب البيانات وحساب الاتجاه العام (1H EMA50)
     df_1h = get_clean_data("GC=F", period="15d", interval="1h")
     df_1h['EMA50'] = df_1h['close'].ewm(span=50, adjust=False).mean()
-    current_price = float(df_1h['close'].iloc[-1])
+    futures_price = float(df_1h['close'].iloc[-1])
     ema_1h = float(df_1h['EMA50'].iloc[-1])
-    trend_dir = 1 if current_price > ema_1h else -1
+    trend_dir = 1 if futures_price > ema_1h else -1
     htf_trend = "صاعد (شراء)" if trend_dir == 1 else "هابط (بيع)"
+
+    # حساب الفارق مع سعر السبوت XAUUSD
+    offset = get_spot_offset(futures_price)
+    spot_price = futures_price + offset
 
     # 4. جلب بيانات 15 دقيقة وفحص التذبذب (ATR) والسيولة
     df_15m = get_clean_data("GC=F", period="7d", interval="15m")
@@ -197,11 +221,11 @@ def scan_market():
     # إرسال نبضة اطمئنان يومية الساعة 10 صباحاً مع مستويات اليوم
     today_str = now_baghdad.strftime("%Y-%m-%d")
     if now_baghdad.hour == 10 and last_heartbeat_date != today_str:
-        asia_msg = f"${levels['ASIA_LOW']:.2f} - ${levels['ASIA_HIGH']:.2f}" if levels['ASIA_HIGH'] else "غير مكتمل"
+        asia_msg = f"${levels['ASIA_LOW'] + offset:.2f} - ${levels['ASIA_HIGH'] + offset:.2f}" if levels['ASIA_HIGH'] else "غير مكتمل"
         hb_report = (
             f"البوت نشط ويراقب جلسة لندن ونيويورك.\n"
-            f"السعر الحالي: ${current_price:.2f} ({htf_trend})\n"
-            f"قمة/قاع أمس: PDH ${levels['PDH']:.2f} | PDL ${levels['PDL']:.2f}\n"
+            f"سعر XAUUSD الفوري: ${spot_price:.2f} ({htf_trend})\n"
+            f"قمة/قاع أمس: PDH ${levels['PDH'] + offset:.2f} | PDL ${levels['PDL'] + offset:.2f}\n"
             f"مدى آسيا: {asia_msg}"
         )
         send_phone_alert(title="صباح الخير: خريطة سيولة الذهب اليوم", message=hb_report, priority="low", tags="sunrise,bell")
@@ -231,11 +255,10 @@ def scan_market():
         print("-> لا توجد منطقة Order Block صالحة حالياً.")
         return
 
-    # 6. تقييم جودة الفرصة (هل يوجد سحب سيولة PDH/Asia أو FVG؟)
-    has_swept, sweep_info = check_liquidity_sweep(df_15m, levels, trend_dir)
+    # 6. تقييم جودة الفرصة
+    has_swept, sweep_info = check_liquidity_sweep(df_15m, levels, trend_dir, offset)
     has_fvg = not aligned_fvgs.empty
 
-    # نطلب إما سحب سيولة (A+) أو وجود فجوة سعرية FVG داعمة (A) لضمان عدم الدخول العشوائي
     if not has_swept and not has_fvg:
         print("-> توجد منطقة OB لكن بدون سحب سيولة أو FVG داعم، تم التجاهل.")
         return
@@ -247,20 +270,24 @@ def scan_market():
         zone_height = abs(ob_top - ob_bottom)
 
         if trend_dir == 1:
-            entry = ob_top
-            if abs(current_price - entry) > 15.0:
+            entry_fut = ob_top
+            if abs(futures_price - entry_fut) > 15.0:
                 continue
-            stop_loss = ob_bottom - max(zone_height * 0.15, 1.5)
-            sl_distance = abs(entry - stop_loss)
+            sl_fut = ob_bottom - max(zone_height * 0.15, 1.5)
+            sl_distance = abs(entry_fut - sl_fut)
+            entry = entry_fut + offset
+            stop_loss = sl_fut + offset
             tp1 = entry + TP1_DOLLARS
             tp2 = entry + TP2_DOLLARS
             setup_type = "شراء (BUY LIMIT)"
         else:
-            entry = ob_bottom
-            if abs(entry - current_price) > 15.0:
+            entry_fut = ob_bottom
+            if abs(entry_fut - futures_price) > 15.0:
                 continue
-            stop_loss = ob_top + max(zone_height * 0.15, 1.5)
-            sl_distance = abs(stop_loss - entry)
+            sl_fut = ob_top + max(zone_height * 0.15, 1.5)
+            sl_distance = abs(sl_fut - entry_fut)
+            entry = entry_fut + offset
+            stop_loss = sl_fut + offset
             tp1 = entry - TP1_DOLLARS
             tp2 = entry - TP2_DOLLARS
             setup_type = "بيع (SELL LIMIT)"
@@ -281,7 +308,6 @@ def scan_market():
         print("-> تم إرسال هذه الفرصة مسبقاً.")
         return
 
-    # تحديد تصنيف الصفقة وأولوية الإشعار
     if has_swept:
         quality_tag = "🔥 صفقة ذهبية (A+ سحب سيولة)"
         alert_priority = "urgent"
@@ -292,28 +318,28 @@ def scan_market():
         alert_tags = "chart_with_upwards_trend,moneybag"
 
     # 7. فحص الأخبار عبر Gemini
-    is_news_safe, news_summary = check_news_with_gemini(setup_type, current_price, quality_tag)
+    is_news_safe, news_summary = check_news_with_gemini(setup_type, spot_price, quality_tag)
     if not is_news_safe:
         print(f"-> تم إلغاء الإشارة بسبب خبر عاجل: {news_summary}")
         last_sent_signal_id = signal_id
         return
 
-    # 8. توليد الشارت وإرسال التقرير المتكامل
+    # 8. توليد الشارت وإرسال التقرير المتكامل بأسعار XAUUSD
     fvg_top = float(aligned_fvgs.iloc[-1]['FVG_Top']) if has_fvg else None
     fvg_bottom = float(aligned_fvgs.iloc[-1]['FVG_Bottom']) if has_fvg else None
-    chart_file = generate_chart(df_15m, ob_top, ob_bottom, fvg_top, fvg_bottom, levels, trend_dir)
+    chart_file = generate_chart(df_15m, ob_top, ob_bottom, fvg_top, fvg_bottom, levels, trend_dir, offset)
 
     report = (
         f"{quality_tag}\n"
         f"نوع الأمر: {setup_type}\n"
         f"السيولة المسحوبة: {sweep_info}\n"
         f"--------------------\n"
-        f"نقطة الدخول: ${entry:.2f} (السعر الآن: ${current_price:.2f})\n"
+        f"نقطة الدخول (XAUUSD): ${entry:.2f} (السعر الآن: ${spot_price:.2f})\n"
         f"وقف الخسارة (SL): ${stop_loss:.2f} (المخاطرة: ${actual_risk:.2f})\n"
         f"الهدف الأول (TP1): ${tp1:.2f} (+${TP1_DOLLARS:.0f} لتأمين الصفقة)\n"
         f"الهدف الثاني (TP2): ${tp2:.2f} (+${TP2_DOLLARS:.0f})\n"
         f"--------------------\n"
-        f"PDH: ${levels['PDH']:.2f} | PDL: ${levels['PDL']:.2f}\n"
+        f"PDH: ${levels['PDH'] + offset:.2f} | PDL: ${levels['PDL'] + offset:.2f}\n"
         f"الأخبار (Gemini):\n{news_summary}"
     )
 
@@ -329,7 +355,7 @@ def scan_market():
 
 if __name__ == "__main__":
     print("==================================================")
-    print("تم تشغيل النسخة الاحترافية لمساعد الذهب (Pro Scalping)")
+    print("تم تشغيل النسخة الاحترافية لمساعد الذهب (XAUUSD Spot)")
     print("==================================================")
     
     while True:
